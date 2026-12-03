@@ -1,0 +1,180 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function owns(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function validProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'username', 'displayName', 'email', 'createdAt', 'photoPath',
+          'shareProfile', 'shareProgress', 'theme', 'customExercises'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'username', 'displayName', 'email', 'createdAt', 'timeZone', 'photoPath',
+          'shareProfile', 'shareProgress', 'theme', 'customExercises'
+        ]) &&
+        data.uid == uid &&
+        data.username is string && data.username.matches('^[a-zA-Z0-9_]{3,20}$') &&
+        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 60 &&
+        data.email is string && data.email.size() <= 254 &&
+        data.createdAt is string && data.createdAt.size() == 24 &&
+        (!('timeZone' in data) || (data.timeZone is string && data.timeZone.size() >= 3 && data.timeZone.size() <= 64)) &&
+        data.photoPath is string && data.photoPath.size() <= 512 &&
+        data.shareProfile is bool && data.shareProgress is bool &&
+        data.theme in ['dark', 'light'] &&
+        data.customExercises is list && data.customExercises.size() <= 100;
+    }
+
+    function isMember(groupId) {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/groups/$(groupId)/members/$(request.auth.uid));
+    }
+
+    function canReadSharedProfile(groupId, memberUid) {
+      let memberPath = /databases/$(database)/documents/groups/$(groupId)/members/$(memberUid);
+      let profilePath = /databases/$(database)/documents/users/$(memberUid);
+      return isMember(groupId) &&
+        exists(memberPath) &&
+        get(memberPath).data.shareProfile == true &&
+        get(profilePath).data.shareProfile == true;
+    }
+
+    function canReadSharedStats(groupId, memberUid) {
+      let memberPath = /databases/$(database)/documents/groups/$(groupId)/members/$(memberUid);
+      let profilePath = /databases/$(database)/documents/users/$(memberUid);
+      return isMember(groupId) &&
+        exists(memberPath) &&
+        get(memberPath).data.shareProgress == true &&
+        get(profilePath).data.shareProgress == true;
+    }
+
+    function validWorkout() {
+      let data = request.resource.data;
+      return data.keys().hasAll(['exercise', 'date', 'sets', 'rpe', 'notes', 'updatedAt']) &&
+        data.keys().hasOnly(['exercise', 'date', 'sets', 'rpe', 'notes', 'updatedAt']) &&
+        data.exercise is string && data.exercise.size() > 0 && data.exercise.size() <= 80 &&
+        data.date is string &&
+        data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$') &&
+        data.sets is list && data.sets.size() > 0 && data.sets.size() <= 30 &&
+        (data.rpe == null || (data.rpe is int && data.rpe >= 1 && data.rpe <= 10)) &&
+        data.notes is string && data.notes.size() <= 280 &&
+        data.updatedAt == request.time;
+    }
+
+    function validPhoto(uid, photoId) {
+      let data = request.resource.data;
+      return data.keys().hasAll(['id', 'storagePath', 'date', 'notes']) &&
+        data.keys().hasOnly(['id', 'storagePath', 'date', 'notes']) &&
+        data.id == photoId &&
+        data.storagePath == 'users/' + uid + '/progress/' + photoId + '.jpg' &&
+        data.date is string && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.notes is string && data.notes.size() <= 160;
+    }
+
+    match /usernames/{username} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid &&
+        request.resource.data.keys().hasOnly(['uid']) &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+      allow update, delete: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if owns(uid);
+      allow list: if false;
+      allow create: if owns(uid) &&
+        request.resource.data.keys().hasAll(['timeZone']) &&
+        validProfile(request.resource.data, uid) &&
+        getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == uid;
+      allow update: if owns(uid) &&
+        validProfile(request.resource.data, uid) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.username == resource.data.username &&
+        request.resource.data.email == resource.data.email &&
+        request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if false;
+
+      match /workouts/{workoutId} {
+        allow read, delete: if owns(uid);
+        allow create, update: if owns(uid) && validWorkout();
+      }
+
+      match /photos/{photoId} {
+        allow read, delete: if owns(uid);
+        allow create: if owns(uid) && validPhoto(uid, photoId);
+        allow update: if false;
+      }
+
+      match /groupMemberships/{groupId} {
+        allow read: if owns(uid);
+        allow create: if owns(uid) &&
+          request.resource.data.keys().hasOnly(['joinedAt']) &&
+          request.resource.data.joinedAt is string &&
+          existsAfter(/databases/$(database)/documents/groups/$(groupId)) &&
+          getAfter(/databases/$(database)/documents/groups/$(groupId)).data.inviteCode == groupId;
+        allow update: if false;
+        allow delete: if owns(uid);
+      }
+    }
+
+    match /groups/{groupId} {
+      allow get: if signedIn() &&
+        (isMember(groupId) || resource.data.inviteCode == groupId);
+      allow list: if false;
+      allow create: if signedIn() &&
+        request.resource.data.keys().hasAll(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt']) &&
+        request.resource.data.id == groupId &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 48 &&
+        request.resource.data.createdAt is string && request.resource.data.createdAt.size() == 24 &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.inviteCode == groupId;
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.keys().hasAll(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt']) &&
+        request.resource.data.keys().hasOnly(['id', 'name', 'ownerUid', 'inviteCode', 'createdAt']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 48 &&
+        request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.inviteCode == resource.data.inviteCode;
+      allow delete: if false;
+
+      match /members/{memberUid} {
+        allow get, list: if isMember(groupId);
+        allow create: if owns(memberUid) &&
+          request.resource.data.keys().hasOnly(['uid', 'shareProfile', 'shareProgress']) &&
+          request.resource.data.keys().hasAll(['uid', 'shareProfile', 'shareProgress']) &&
+          request.resource.data.uid == memberUid &&
+          request.resource.data.shareProfile is bool &&
+          request.resource.data.shareProgress is bool &&
+          request.resource.data.shareProfile == get(/databases/$(database)/documents/users/$(memberUid)).data.shareProfile &&
+          request.resource.data.shareProgress == get(/databases/$(database)/documents/users/$(memberUid)).data.shareProgress &&
+          existsAfter(/databases/$(database)/documents/users/$(memberUid)/groupMemberships/$(groupId)) &&
+          (isMember(groupId) ||
+            getAfter(/databases/$(database)/documents/groups/$(groupId)).data.ownerUid == request.auth.uid ||
+            get(/databases/$(database)/documents/groups/$(groupId)).data.inviteCode == groupId);
+        allow update: if false;
+        allow delete: if owns(memberUid) || (signedIn() &&
+          get(/databases/$(database)/documents/groups/$(groupId)).data.ownerUid == request.auth.uid);
+      }
+
+      match /publicProfiles/{memberUid} {
+        allow get: if canReadSharedProfile(groupId, memberUid) && resource.data.shareProfile == true;
+        allow list: if false;
+        allow create, update: if false;
+        allow delete: if owns(memberUid);
+      }
+
+      match /stats/{memberUid} {
+        allow get: if canReadSharedStats(groupId, memberUid) && resource.data.shareProgress == true;
+        allow list: if false;
+        allow create, update: if false;
+        allow delete: if owns(memberUid);
+      }
+    }
+  }
+}
